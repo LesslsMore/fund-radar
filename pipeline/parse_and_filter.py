@@ -114,6 +114,16 @@ def main():
     codes = [f["基金代码"] for f in funds]
     dup = [c for c, n in Counter(codes).items() if n > 1]
     print(f"重复基金代码: {len(dup)} 个" + (f" -> {dup[:10]}" if dup else ""))
+    if dup:
+        # 源数据偶尔仍可能重复返回同一代码: 以净值日期较新的一条为准, 保证主键唯一。
+        best = {}
+        for f in funds:
+            code = f["基金代码"]
+            old = best.get(code)
+            if old is None or str(f.get("净值日期", "")) >= str(old.get("净值日期", "")):
+                best[code] = f
+        funds = list(best.values())
+        print(f"已按基金代码去重: {len(codes)} -> {len(funds)} 条")
 
     # 中间数据 1: 全量
     write_csv(os.path.join(INTER_DIR, "all_funds.csv"), funds, ALL_FIELDS)

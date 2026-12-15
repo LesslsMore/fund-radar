@@ -26,12 +26,27 @@ const CANDIDATES = [
 const RAW_DB_URL = process.env.RAW_DB_URL ||
   'https://raw.githubusercontent.com/LesslsMore/fund-radar/main/api/db/funds.db';
 const MAX_AGE_MS = 6 * 3600 * 1000; // /tmp 缓存超过 6 小时则重新下载
+const RETRY_MS = 5 * 60 * 1000; // 下载失败后 5 分钟再试, 期间继续用旧库
+
+// 线上 Serverless 的部署包里可能自带一份旧 funds.db (Netlify 的 zip 里就有)。
+// 不能让它盖住 GitHub main 上每天更新的新库, 所以线上只认下载的 /tmp 副本。
+const USE_REMOTE_DB = Boolean(
+  process.env.FORCE_REMOTE_DB ||
+  process.env.VERCEL ||
+  process.env.NETLIFY ||
+  process.env.AWS_LAMBDA_FUNCTION_NAME ||
+  process.env.LAMBDA_TASK_ROOT
+);
 
 let _db = null;
+let _loadedAt = 0;
+let _loading = null;
 
 async function resolveDbPath() {
-  const local = CANDIDATES.find((c) => fs.existsSync(c));
-  if (local) return local;
+  if (!USE_REMOTE_DB) {
+    const local = CANDIDATES.find((c) => fs.existsSync(c));
+    if (local) return local;
+  }
 
   const dest = path.join(os.tmpdir(), 'fund-radar-funds.db');
   const stale = fs.existsSync(dest) &&
@@ -40,6 +55,10 @@ async function resolveDbPath() {
     const res = await fetch(RAW_DB_URL);
     if (!res.ok) throw new Error(`db download failed: HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 1024 * 1024 ||
+        buf.subarray(0, 16).toString('latin1') !== 'SQLite format 3\u0000') {
+      throw new Error(`db download invalid: ${buf.length} bytes`);
+    }
     const tmp = dest + '.tmp';
     fs.writeFileSync(tmp, buf);
     fs.renameSync(tmp, dest);
@@ -47,12 +66,38 @@ async function resolveDbPath() {
   return dest;
 }
 
-export async function getDb() {
-  if (_db) return _db;
+async function loadDb() {
   const p = await resolveDbPath();
-  _db = new DatabaseSync(p);
-  _db.exec('PRAGMA query_only = 1');
-  return _db;
+  const db = new DatabaseSync(p);
+  db.exec('PRAGMA query_only = 1');
+  return db;
+}
+
+export async function getDb() {
+  if (_db && Date.now() - _loadedAt < MAX_AGE_MS) return _db;
+  if (!_loading) {
+    _loading = (async () => {
+      try {
+        const db = await loadDb();
+        const old = _db;
+        _db = db;
+        _loadedAt = Date.now();
+        if (old) {
+          try { old.close(); } catch {}
+        }
+        return db;
+      } catch (e) {
+        if (_db) {
+          // 刷新失败 (网络/源站临时故障) 时继续用上一次的快照, 别把整站打挂。
+          _loadedAt = Date.now() - MAX_AGE_MS + RETRY_MS;
+          console.error('[fund-radar] refresh db failed, keep previous:', e.message);
+          return _db;
+        }
+        throw e;
+      }
+    })().finally(() => { _loading = null; });
+  }
+  return _loading;
 }
 
 export function ok(res, data, cacheSec = 300) {

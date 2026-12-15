@@ -1,26 +1,27 @@
 # -*- coding: utf-8 -*-
 """
-东方财富-天天基金网《开放式基金场外申购状态一览表》全量爬虫
+东方财富-天天基金网《开放式基金场外申购状态一览表》全量快照爬虫
+
 页面: https://fund.eastmoney.com/Fund_sgzt.html
-接口: https://fund.eastmoney.com/Data/Fund_JJJZ_Data.aspx?t=8&page={i},50&sort=fcode,asc&js=reData
-说明: 与网页端保持一致的分页大小(50条/页), 共 record=27526 条 / pages=551 页
-      按 fcode(基金代码) 升序分页, 代码不变, 分页稳定, 避免长爬取过程中限额值变动导致漏抓/重抓
-输出: fund_data/raw/page_001.txt ~ page_551.txt  (服务器原始响应, 原样保存)
+接口: https://fund.eastmoney.com/Data/Fund_JJJZ_Data.aspx?t=8&page={page},{size}&sort=fcode,asc&js=reData
+
+以前按 50 条/页抓 551~600 页, 全程 20~35 分钟。抓取期间源站基金会新增/调整,
+分页边界随之移动, 于是出现同一代码出现在两页(UNIQUE 冲突)或最后一页条数对不上。
+现在把每页条数直接调到覆盖全量(当前 30000 只), 一次请求拿到同一时刻的完整快照,
+不再有跨页错位问题。原始响应仍按老格式写到 raw/page_001.txt, 下游解析不用改。
+
+输出: FUND_RAW_DIR/page_001.txt  (服务器原始响应, 原样保存)
 """
+import glob
 import json
 import os
 import re
-import sys
 import time
-import random
 import requests
-
 
 # 目录可被环境变量覆盖 (GitHub Actions 使用), 默认 <repo>/<name>
 BASE_DIR = os.environ.get("FUND_DATA_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RAW_DIR = os.environ.get("FUND_RAW_DIR", os.path.join(BASE_DIR, "raw"))
-INTER_DIR = os.environ.get("FUND_INTER_DIR", os.path.join(BASE_DIR, "intermediate"))
-OUT_DIR = os.environ.get("FUND_OUT_DIR", os.path.join(BASE_DIR, "output"))
 os.makedirs(RAW_DIR, exist_ok=True)
 
 API = "https://fund.eastmoney.com/Data/Fund_JJJZ_Data.aspx"
@@ -30,121 +31,66 @@ HEADERS = {
     "Referer": "https://fund.eastmoney.com/Fund_sgzt.html",
     "Accept": "*/*",
 }
-PAGE_SIZE = 50
-TOTAL_PAGES = 551
+# 接口的 page 参数是 "页码,每页条数"。50000 足以包含当前全量(~30000 只),
+# 服务端会按实际记录数返回; 若未来超过 50000 会因 pages != 1 明确报错。
+SNAPSHOT_PAGE_SIZE = 50000
 
 session = requests.Session()
 session.headers.update(HEADERS)
 
 
-def fetch_page(page_idx: int) -> bytes:
-    """抓取一页, 返回服务器原始字节; 带重试与退避"""
-    url = f"{API}?t=8&page={page_idx},{PAGE_SIZE}&sort=fcode,asc&js=reData"
+def fetch_snapshot():
+    """一次请求拿全量快照, 返回 (原始字节, 解析后的 datas 列表, record 数)。"""
+    url = f"{API}?t=8&page=1,{SNAPSHOT_PAGE_SIZE}&sort=fcode,asc&js=reData"
     last_err = None
     for attempt in range(1, 5):
         try:
-            r = session.get(url, timeout=(10, 30))
+            r = session.get(url, timeout=(10, 60))
             r.raise_for_status()
-            content = r.content
-            # 基本有效性校验
-            text_head = content[:200].decode("utf-8", errors="replace")
-            if "var reData=" not in text_head or "datas:[" not in text_head:
-                raise ValueError(f"响应格式异常: {text_head[:80]!r}")
-            return content
+            text = r.content.decode("utf-8", errors="replace")
+            if "var reData=" not in text[:200] or "datas:[" not in text:
+                raise ValueError(f"响应格式异常: {text[:80]!r}")
+            m = re.search(r'datas:(\[.*?\]),record:"?(\d+)"?', text, re.S)
+            if not m:
+                raise ValueError("响应缺少 datas/record 字段")
+            datas = json.loads(m.group(1))
+            record = int(m.group(2))
+            m_pages = re.search(r'pages:"(\d+)"', text)
+            pages = int(m_pages.group(1)) if m_pages else -1
+            if pages != 1:
+                raise ValueError(
+                    f"未拿到全量单页快照 (pages={pages}); 源站可能超过 {SNAPSHOT_PAGE_SIZE} 条, "
+                    "请调大 SNAPSHOT_PAGE_SIZE")
+            if len(datas) != record:
+                raise ValueError(f"快照条数不一致: items={len(datas)} record={record}")
+            return r.content, datas, record
         except Exception as e:  # noqa: BLE001
             last_err = e
             wait = attempt * 2
-            print(f"[page {page_idx}] 第{attempt}次尝试失败: {e}; {wait}s 后重试", flush=True)
+            print(f"第{attempt}次尝试失败: {e}; {wait}s 后重试", flush=True)
             time.sleep(wait)
-    raise RuntimeError(f"page {page_idx} 重试 4 次仍失败: {last_err}")
-
-
-def validate(content: bytes, page_idx: int, expect_pages: int):
-    """解析返回的 record/pages/curpage 与本页条数"""
-    text = content.decode("utf-8", errors="replace")
-    m_rec = re.search(r'record:"(\d+)"', text)
-    m_pg = re.search(r'pages:"(\d+)"', text)
-    m_cur = re.search(r'curpage:"(\d+)"', text)
-    n_items = text.count('["')
-    rec = int(m_rec.group(1)) if m_rec else -1
-    pages = int(m_pg.group(1)) if m_pg else -1
-    cur = int(m_cur.group(1)) if m_cur else -1
-    if pages != expect_pages:
-        print(f"[page {page_idx}] 警告: pages={pages} 与预期 {expect_pages} 不一致", flush=True)
-    if cur != page_idx:
-        print(f"[page {page_idx}] 警告: curpage={cur} 与请求页不一致", flush=True)
-    return rec, pages, cur, n_items
+    raise RuntimeError(f"全量快照重试 4 次仍失败: {last_err}")
 
 
 def main():
-    global TOTAL_PAGES  # main 内会按服务端页数动态更新, 必须声明为全局
-    start_page = 1
-    # 断点续传: 已存在且有效的页文件跳过
-    done = set()
-    for i in range(1, TOTAL_PAGES + 1):
-        fp = os.path.join(RAW_DIR, f"page_{i:03d}.txt")
-        if os.path.exists(fp) and os.path.getsize(fp) > 200:
-            with open(fp, "rb") as f:
-                head = f.read(100).decode("utf-8", errors="replace")
-            if "var reData=" in head:
-                done.add(i)
-    if done:
-        print(f"断点续传: 已有 {len(done)} 页缓存", flush=True)
-
     t0 = time.time()
-    total_record = None
-    for i in range(1, 10 ** 9):
-        if i > TOTAL_PAGES:
-            break
-        if i in done:
-            continue
-        content = fetch_page(i)
-        fp = os.path.join(RAW_DIR, f"page_{i:03d}.txt")
-        with open(fp, "wb") as f:
-            f.write(content)
-        rec, pages, cur, n_items = validate(content, i, TOTAL_PAGES)
-        if pages > 0 and pages != TOTAL_PAGES:
-            print(f"服务端页数变化: {TOTAL_PAGES} -> {pages}, 自动跟随", flush=True)
-            TOTAL_PAGES = pages
-        if total_record is None:
-            total_record = rec
-        if i % 25 == 0 or i == TOTAL_PAGES:
-            elapsed = time.time() - t0
-            eta = elapsed / i * (TOTAL_PAGES - i)
-            print(f"进度 {i}/{TOTAL_PAGES} 页 | 本页{n_items}条 | 总记录{rec} | "
-                  f"已用{elapsed:.0f}s 剩余约{eta:.0f}s", flush=True)
-        time.sleep(0.15 + random.random() * 0.15)  # 限速, 对站点友好
 
-    print(f"抓取完成: 共 {TOTAL_PAGES} 页, 总记录 {total_record} 条, "
-          f"耗时 {time.time() - t0:.0f}s", flush=True)
+    # 清掉上一轮的分页文件: 旧 page_002... 若残留, 解析脚本会把它们和本次快照混在一起。
+    for old in glob.glob(os.path.join(RAW_DIR, "page_*.txt")):
+        os.remove(old)
 
-    # 抓取完整性校验: 每页条数 + 汇总条数
-    total_items = 0
-    bad_pages = []
-    p1_text = open(os.path.join(RAW_DIR, "page_001.txt"), "rb").read().decode("utf-8", errors="replace")
-    m1 = re.search(r'record:"(\d+)"', p1_text)
-    total_record = int(m1.group(1)) if m1 else None
-    for i in range(1, TOTAL_PAGES + 1):
-        fp = os.path.join(RAW_DIR, f"page_{i:03d}.txt")
-        text = open(fp, "rb").read().decode("utf-8", errors="replace")
-        m = re.search(r"datas:(\[.*?\]),record:", text, re.S)
-        if not m:
-            bad_pages.append((i, "no datas"))
-            continue
-        try:
-            arr = json.loads(m.group(1))
-        except Exception as e:  # noqa: BLE001
-            bad_pages.append((i, f"json err: {e}"))
-            continue
-        expect = PAGE_SIZE if i < TOTAL_PAGES else total_record - PAGE_SIZE * (TOTAL_PAGES - 1)
-        if len(arr) != expect:
-            bad_pages.append((i, f"items={len(arr)} expect={expect}"))
-        total_items += len(arr)
-    print(f"汇总: 全部页累计 {total_items} 条", flush=True)
-    if bad_pages:
-        print("异常页:", bad_pages, flush=True)
-        sys.exit(2)
-    print("完整性校验通过: 无缺页/缺条", flush=True)
+    content, datas, record = fetch_snapshot()
+    fp = os.path.join(RAW_DIR, "page_001.txt")
+    with open(fp, "wb") as f:
+        f.write(content)
+
+    codes = [str(d[0]) for d in datas]
+    unique = len(set(codes))
+    print(f"抓取完成: 全量单次快照 {record} 条, 唯一基金代码 {unique} 个, "
+          f"耗时 {time.time() - t0:.1f}s", flush=True)
+    if unique != record:
+        print(f"警告: 同一快照内出现 {record - unique} 条重复代码, 将由 parse_and_filter.py 去重",
+              flush=True)
 
 
 if __name__ == "__main__":

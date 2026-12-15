@@ -11,7 +11,7 @@
 ┌─────────────────────────────────────────────────────────────────┐
 │  GitHub Actions (定时 cron, 免费额度)                             │
 │    每天 01:30 (北京) 自动运行 pipeline/ 四个爬虫脚本               │
-│    申购状态551页 → 解析筛选 → 排行接口(收益) → F10(夏普/标准差)      │
+│    申购状态全量快照(1 次请求) → 解析筛选 → 排行接口(收益) → F10(夏普) │
 │    → build_db.py 重建 api/db/funds.db → 提交推送                  │
 │                          │ git push                             │
 │                          ▼                                        │
@@ -45,7 +45,7 @@ fund-radar/
 │       ├── components/FundCard.vue
 │       └── api/client.js      #   API 调用唯一入口(小程序可复用同一套路径)
 ├── pipeline/                  # 定时爬取流水线 (GitHub Actions 运行)
-│   ├── scrape_all.py          #   申购状态 551 页 (t=8 接口)
+│   ├── scrape_all.py          #   申购状态全量快照 (t=8 接口, 一次拿全 30000 条)
 │   ├── parse_and_filter.py    #   解析 + 债券筛选 + 限额分组
 │   ├── fetch_returns.py       #   排行接口 102 页(阶段涨幅) + pingzhongdata 补漏
 │   ├── fetch_sharpe.py        #   F10 特色数据页(夏普/标准差)
@@ -70,7 +70,8 @@ fund-radar/
 ### 数据库的分发方式（重要）
 
 - **Cloudflare**：数据存 **D1**（Cloudflare 官方 Serverless SQLite，免费 5GB）。每日 Actions 爬取后自动同步进 D1
-  （需在仓库 Secrets 配置 `CLOUDFLARE_API_TOKEN`，见下方步骤 5；未配置时自动跳过，不影响其他平台）。
+  （必须在仓库 Secrets 配置 `CLOUDFLARE_API_TOKEN`，见下方步骤 5；缺失时 Actions 会直接失败并提示，
+  因为 Cloudflare 是主力入口，数据不同步就等于数据没更新）。
   函数直接查询 D1，无需运行时下载文件。
 - **Vercel / Netlify**：`api/db/funds.db` 不随部署上传（Vercel 走 `.vercelignore`；Netlify 打包本来就不含它）。
   函数**冷启动时从 `raw.githubusercontent.com/main/api/db/funds.db` 下载最新库**并缓存到实例 /tmp（6 小时过期重下）。
@@ -91,7 +92,8 @@ fund-radar/
 4. **Netlify**：`netlify login` 后 `netlify sites:create --name <全局唯一名> --account-slug <slug>`，再 `netlify deploy --build --prod`
 5. **打通 Cloudflare 每日同步**（可选，仅 CF 平台需要）：到 Cloudflare 控制台创建 API Token（权限 Account→D1→Edit），然后：
    `gh secret set CLOUDFLARE_API_TOKEN --body "<Token>"`
-   （`CLOUDFLARE_ACCOUNT_ID` 和 `CLOUDFLARE_D1_DATABASE_ID` 本仓库已预置；未配 Token 时 Actions 自动跳过 D1 同步。）
+   （`CLOUDFLARE_ACCOUNT_ID` 和 `CLOUDFLARE_D1_DATABASE_ID` 本仓库已预置。Token 需具备
+   `Account → D1 → Edit` 权限；缺失或过期时 D1 同步步骤会报错，不会静默跳过。）
 6. 完成。每日数据更新链路：Actions 爬取 → 提交新 funds.db + 同步 D1 → 三平台全部自动生效。
 
 **验证工具**：本地网络访问不到部署域名时（国内常见），用仓库自带的云端验证——

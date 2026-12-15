@@ -25,6 +25,7 @@ jobs:
       FUND_INTERMEDIATE_DIR: ${{ github.workspace }}/pipeline/data/intermediate
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -35,7 +36,7 @@ jobs:
       - name: Install deps
         run: pip install requests
 
-      - name: Scrape subscription status (551 pages)
+      - name: Scrape subscription status (one full snapshot)
         run: python pipeline/scrape_all.py
 
       - name: Parse and filter
@@ -50,18 +51,6 @@ jobs:
       - name: Build SQLite
         run: python pipeline/build_db.py
 
-      # 可选: 仓库配置了 Cloudflare secrets 时, 同步数据到 D1 (供 Cloudflare Pages 部署使用)
-      - name: Sync to Cloudflare D1
-        if: env.CLOUDFLARE_ACCOUNT_ID != '' && env.CLOUDFLARE_D1_DATABASE_ID != '' && env.CLOUDFLARE_API_TOKEN != ''
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          python pipeline/export_d1_sql.py
-          for f in pipeline/data/d1_dump_*.sql; do
-            echo "executing $f"
-            npx --yes wrangler@latest d1 execute fund-radar --remote --file="$f" -y
-          done
-
       - name: Commit database (skip if unchanged)
         run: |
           git config user.name "fund-bot"
@@ -73,3 +62,16 @@ jobs:
             git commit -m "chore(data): daily update $(date -u +%F)"
             git push
           fi
+
+      # Cloudflare Pages 是主力入口, 数据来自 D1。必须同步成功, 不能再静默跳过。
+      - name: Sync to Cloudflare D1
+        run: |
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ] || [ -z "$CLOUDFLARE_D1_DATABASE_ID" ] || [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::缺少 Cloudflare secrets, D1 不会更新 (Cloudflare Pages 数据会停留在旧版本)"
+            exit 1
+          fi
+          python pipeline/export_d1_sql.py
+          for f in pipeline/data/d1_dump_*.sql; do
+            echo "executing $f"
+            npx --yes wrangler@latest d1 execute fund-radar --remote --file="$f" -y
+          done
